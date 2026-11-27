@@ -2482,14 +2482,7 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        // Looked at before it is swapped: every draw asks, on many threads,
-        // and only the first of a frame needs to write the shared line.
-        let first =
-            FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
-        }
-        if !is_bake && !(first && early_ms > 0) {
+        if !is_bake && (early_ms == 0 || FRAME.load(Ordering::Relaxed) == frame) {
             return;
         }
         let Some(heap) = self
@@ -2504,6 +2497,13 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        // Loading-screen draws can arrive before a usable view heap. Let the
+        // first draw that can upload textures claim the frame's early pass.
+        let first =
+            FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
+        if first {
+            BAKED_MS.store(0, Ordering::Relaxed);
+        }
         if is_bake {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());

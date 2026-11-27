@@ -18,7 +18,7 @@ if not exist "%runner%" (
   echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
   exit /b 2
 )
-if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
+if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=0.8"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
 if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
@@ -32,9 +32,11 @@ if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
-rem A constant, not the frame estimate: walking into a bright doorway raised
-rem the estimate and washed the whole frame out. constant:1.0 is even light.
-if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=constant:0.8"
+rem Lift indirect light in shadows while keeping the probe highlight ceiling.
+if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=1.35"
+if not defined VICTORY_AMBIENT_MARCH set "VICTORY_AMBIENT_MARCH=0.5"
+if not defined VICTORY_AMBIENT_MOST set "VICTORY_AMBIENT_MOST=1.26"
+if not defined VICTORY_AMBIENT_SETTLE set "VICTORY_AMBIENT_SETTLE=400,3"
 rem The write guard misses some titles' writes: skin on a guard's arms and the
 rem phone's frame read garbage (colour noise) until every check hashed the
 rem texture again. Costs some CPU; the frame rate held at 5-7 fps here.
@@ -54,6 +56,9 @@ if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"
 if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
 if not defined VICTORY_LIBRARY_STORE_LATER set "VICTORY_LIBRARY_STORE_LATER=1"
 if not defined VICTORY_PIPELINE_WAIT_MS set "VICTORY_PIPELINE_WAIT_MS=0"
+if not defined VICTORY_HAIR set "VICTORY_HAIR=1"
+rem Hair-only shadow masks and opaque temporal resolve frame statistics.
+if not defined VICTORY_WAVE_WIDE_ONLY set "VICTORY_WAVE_WIDE_ONLY=0a5ecfee6b79e13b,71883e40620a567a"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"

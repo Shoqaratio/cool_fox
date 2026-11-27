@@ -4649,6 +4649,7 @@ impl<'a> Lower<'a> {
     /// A group barrier when every thread arrives, otherwise a meet of this console wave's two
     /// halves. A meet in a block a half does not run is refused: the wait would not finish.
     fn order_waves(&mut self, block: usize, ir_block: Option<usize>) -> usize {
+        let block = self.s.m.follow(block);
         // A mask may first be read as a number in a later block. Its ballot and
         // exchange run where it was defined. Every thread reaches the entry.
         let everyone = ir_block.is_none_or(|b| self.group_all.get(b).copied().unwrap_or(false));
@@ -4667,14 +4668,31 @@ impl<'a> Lower<'a> {
                 self.meet_refuse = Some("a half-meet where not every lane runs");
             }
             block
-        } else if block != self.cur || self.s.m.is_terminated(block) {
-            // A per-wave wait splits the block and moves the lowering cursor.
-            // A deferred exchange cannot replace this predecessor's existing branch.
+        } else if block == self.cur && !self.s.m.is_terminated(block) {
+            self.half_meet_at(block)
+        } else if let Some(b) = ir_block
+            && self.tail[b] == Some(block)
+            && let Some(term) = self.s.m.take_terminator(block)
+        {
+            // A mask may only be read after its defining block has been
+            // emitted. Insert the meet before that block's original exit.
+            let cursor = self.cur;
+            let after = self.half_meet_at(block);
+            self.s.m.reattach_terminator(block, after, term);
+            self.tail[b] = Some(after);
+            for (_, incoming) in self.counters.values_mut() {
+                for (_, pred) in incoming {
+                    if *pred == block {
+                        *pred = after;
+                    }
+                }
+            }
+            self.cur = cursor;
+            after
+        } else {
             self.meet_refuse
                 .get_or_insert("a deferred exchange needs a per-wave meet in a closed block");
             block
-        } else {
-            self.half_meet_at(block)
         };
         if block == self.cur {
             self.cur = done;
@@ -13485,7 +13503,7 @@ impl<'a> Lower<'a> {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
-                incoming.push((x, qb));
+                incoming.push((x, self.edges.get(&(q, b)).copied().or(self.tail[q]).unwrap_or(qb)));
             }
             self.s.m.set_phi(v, incoming);
         }
@@ -13603,7 +13621,7 @@ impl<'a> Lower<'a> {
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
                 };
-                incoming.push((x, qb));
+                incoming.push((x, self.edges.get(&(q, b)).copied().or(self.tail[q]).unwrap_or(qb)));
             }
             self.s.m.set_phi(v, incoming);
         }

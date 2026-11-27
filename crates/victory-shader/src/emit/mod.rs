@@ -722,8 +722,27 @@ fn emit_forms(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=1` opts in.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_some_and(|v| v == "1");
+                // The PPPC variants also need wave-local synchronization
+                // because their four console waves can take different paths.
+                let tiled_pppc = matches!(c.digest,
+                    [0xd2, 0x50, 0x17, 0xba, 0x71, 0xc7, 0xe1, 0x90, 0xbd, 0x13, 0x0a, 0x18, 0xea, 0x27, 0x8f, 0x93]
+                    | [0x90, 0x55, 0xba, 0xc8, 0x1c, 0x0a, 0x41, 0xbb, 0x9c, 0x01, 0x36, 0x9c, 0x52, 0xa7, 0x8e, 0x2d]
+                    | [0x96, 0x14, 0x55, 0x50, 0xa0, 0xc6, 0x7e, 0x48, 0xd3, 0xe7, 0x5f, 0x0b, 0x06, 0x01, 0x1f, 0x7e]
+                    | [0x49, 0x40, 0x66, 0x99, 0x46, 0xa7, 0x42, 0xe3, 0x39, 0x1d, 0x72, 0x4f, 0x42, 0x1f, 0xcb, 0xc7]
+                    | [0xf6, 0x1b, 0x48, 0xe9, 0xdf, 0x3a, 0x10, 0xae, 0x2d, 0x4f, 0xc1, 0x5f, 0xab, 0x3c, 0x30, 0x67]
+                    | [0x39, 0xd2, 0x98, 0x3b, 0x3f, 0x1a, 0x41, 0xe0, 0x93, 0x90, 0x7e, 0x21, 0x8a, 0x8d, 0x11, 0x77]
+                    | [0x77, 0x51, 0x01, 0x07, 0x21, 0x7b, 0xb5, 0xff, 0x15, 0xb0, 0x6a, 0x51, 0x0e, 0xd1, 0xea, 0x3c]
+                    | [0xe3, 0x87, 0xb8, 0x4f, 0xdc, 0x0c, 0xf2, 0x23, 0x89, 0xa6, 0xf8, 0x91, 0x95, 0xb7, 0x21, 0x76]
+                    | [0x68, 0xbf, 0x77, 0x35, 0x1a, 0xdc, 0x9d, 0x64, 0xac, 0xb7, 0x45, 0xb2, 0x2d, 0x0b, 0xe9, 0xd3]);
+                // The ordinary tiled passes also write the shadow mask
+                // sampled at the boundary between hair, clothes, and scenery.
+                let tiled_shadow = tiled_pppc || matches!(c.digest,
+                    [0xf7, 0x78, 0x1f, 0x7e, 0xc2, 0x1a, 0xba, 0x9c, 0xc2, 0xd6, 0xa7, 0x6f, 0x79, 0xed, 0x98, 0xa7]
+                    | [0x83, 0xa4, 0xb0, 0x28, 0xc7, 0xb7, 0x6f, 0xed, 0x8d, 0x4f, 0x68, 0xb9, 0x71, 0x7b, 0xa9, 0x01]
+                    | [0x66, 0xc2, 0x6c, 0x6c, 0xbf, 0x87, 0x87, 0xee, 0xf1, 0x5c, 0x59, 0x26, 0xf0, 0xbd, 0x6f, 0x91]
+                    | [0x1e, 0xd7, 0xe3, 0x77, 0xd2, 0xf4, 0x69, 0x62, 0x47, 0xfc, 0x0a, 0xe2, 0x5b, 0x9d, 0x0c, 0xbc]);
+                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS")
+                    .map_or(tiled_shadow, |value| value == "1");
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -735,7 +754,7 @@ fn emit_forms(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop || defrag {
+                if wide_on || driver_loop || defrag || tiled_pppc && deep_on {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -743,7 +762,7 @@ fn emit_forms(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = if defrag {
+                        let again = if defrag || tiled_pppc && deep_on {
                             lower::with_half_meets(|| widen(c, native, base, why, driver_loop))
                         } else {
                             widen(c, native, base, why, driver_loop)
@@ -864,9 +883,9 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
-        // One program only: two console waves, and a meet per wave instead of a group barrier.
+        // Scoped callers use a meet per wave instead of a group barrier.
         crate::native::StageIo::Cs(cs)
-            if lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}
+            if lower::half_meets() && matches!(cs.threads.iter().product::<u32>(), 128 | 256) => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 wave_why!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);

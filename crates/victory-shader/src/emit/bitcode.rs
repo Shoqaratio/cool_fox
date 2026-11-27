@@ -412,7 +412,7 @@ impl Module {
         }
     }
 
-    fn follow(&self, mut block: usize) -> usize {
+    pub(super) fn follow(&self, mut block: usize) -> usize {
         for _ in 0..64 {
             match self.redirect.get(&block) {
                 Some(&next) if next != block => block = next,
@@ -529,6 +529,26 @@ impl Module {
 
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    pub(super) fn take_terminator(&mut self, block: usize) -> Option<Term> {
+        self.blocks[block].term.take()
+    }
+
+    /// Reattach an exit after inserting instructions that split its block.
+    pub(super) fn reattach_terminator(&mut self, from: usize, to: usize, term: Term) {
+        for &successor in successors(Some(term)).iter() {
+            for &phi in &self.blocks[successor].phis {
+                if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                    for (_, pred) in incoming {
+                        if *pred == from {
+                            *pred = to;
+                        }
+                    }
+                }
+            }
+        }
+        self.terminate(to, term);
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
