@@ -648,10 +648,15 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool], ordered_lds: bool) -
                 _ => continue,
             };
             let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
+                Operand::Vector { reg, dwords } => {
+                    // every dword of the operand: registers reg..reg+dwords, not the
+                    // destination's earlier value the IR also lists (kept by lanes outside EXEC)
+                    let read: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && u16::from(x) < u16::from(reg) + u16::from(dwords.max(1))))
+                        .map(|r| r.1)
+                        .collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
@@ -660,7 +665,24 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool], ordered_lds: bool) -
                 }
                 _ => true,
             });
-            if alike {
+            // reads no operand names: an implicit accumulator (mac) or mask, or the
+            // destination's earlier value, which only a partial write keeps in its result
+            let partial = name.contains("16") || name.contains("mac");
+            let covered = |x: u8| {
+                ops.iter().any(|op| {
+                    matches!(*op, Operand::Vector { reg, dwords }
+                        if (u16::from(reg)..u16::from(reg) + u16::from(dwords.max(1))).contains(&u16::from(x)))
+                })
+            };
+            let implicit = inst.reads.iter().all(|&(r, x)| match r {
+                Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
+                Reg::V(v) if covered(v) => true,
+                Reg::V(v) if !partial && inst.write(Reg::V(v)).is_some() => true,
+                Reg::V(_) => same.contains(&x),
+                Reg::S(_) => !is_mask(x) || same.contains(&x),
+                _ => true,
+            });
+            if alike && implicit {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
         }
@@ -14500,5 +14522,34 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// `lane_uniform` takes a VALU result as alike in every lane only when everything it
+    /// reads is: the destination's earlier value is not a read, but `v_fmac`'s accumulator
+    /// is, and so is `v_cndmask`'s `vcc` (decoded as an operand).
+    #[test]
+    fn lane_uniform_implicit_reads() {
+        let words = [
+            0x7E02_0200u32, // v_mov_b32 v1, s0
+            0x7E04_0201,    // v_mov_b32 v2, s1
+            0x5604_0301,    // v_fmac_f32 v2, v1, v1: alike accumulator
+            0x5600_0301,    // v_fmac_f32 v0, v1, v1: accumulator v0 differs per lane
+            0x7E06_5501,    // v_rcp_f32 v3, v1: the earlier v3 differs per lane
+            0x7D88_0000,    // v_cmp_gt_u32 vcc, s0, v0: a per-lane mask
+            0x0208_0301,    // v_cndmask_b32 v4, v1, v1, vcc
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let all = super::all_lane_blocks(&st).unwrap();
+        let same = super::lane_uniform(&p, &st, &all, false);
+        let insts: Vec<&ir::Inst> = p.blocks.iter().flat_map(|b| &b.insts).collect();
+        let written = |n: usize, r: u8| insts[n].write(ir::Reg::V(r)).unwrap();
+        assert!(same.contains(&written(0, 1)), "v_mov of a scalar");
+        assert!(same.contains(&written(2, 2)), "v_fmac on an alike accumulator");
+        assert!(!same.contains(&written(3, 0)), "v_fmac on a per-lane accumulator");
+        assert!(same.contains(&written(4, 3)), "the earlier v3 is not read");
+        assert!(!same.contains(&written(6, 4)), "v_cndmask on a per-lane vcc");
     }
 }

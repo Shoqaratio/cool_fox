@@ -369,6 +369,18 @@ pub fn track(
             out.waterfall.loads.extend(loads);
         }
     }
+    // A per-lane register index the code walks lane value by lane value
+    // ([`Tracer::index_waterfall`]): the same proof of the masks, no
+    // descriptor. Unproven, its first-lane reads stay what lowering makes
+    // of them (refused where the console's first lane is not known).
+    for b in 0..p.blocks.len() {
+        if let Some((moves, reads)) = t.index_waterfall(b)
+            && let Ok(proof) = t.waterfall(b, &moves, &reads)
+        {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
+        }
+    }
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
@@ -2128,6 +2140,156 @@ impl<'a> Tracer<'a> {
         Ok(out)
     }
 
+    /// A loop of block `b` that moves VGPRs by an index each lane holds, as
+    /// the compiler lowers a per-lane register index:
+    ///
+    /// ```text
+    /// v_readfirstlane_b32 s22, v51
+    /// v_cmp_eq_u32 vcc, s22, v51
+    /// s_and_saveexec_b64 vcc, vcc
+    /// s_mov_b32 m0, s22
+    /// v_movreld_b32 v11, v53
+    /// s_xor_b64 exec, exec, vcc
+    /// s_cbranch_execnz <the loop>
+    /// ```
+    ///
+    /// Its moves and first-lane reads, for [`Self::waterfall`] to prove the
+    /// masks, when the block holds nothing else: only these instructions, each
+    /// first-lane read used by nothing but compares with the very VGPR value it
+    /// read and a copy into M0, and that M0 by nothing but the moves (no phi
+    /// takes either on). Each move is lane by lane, so what a lane does in its
+    /// pass does not depend on the passes before it: the lane's own index is
+    /// the first lane's in that pass.
+    fn index_waterfall(&self, b: usize) -> Option<(Vec<usize>, Vec<Value>)> {
+        const BODY: &[&str] = &[
+            "v_readfirstlane_b32",
+            "v_cmp_eq_u32",
+            "v_cmp_eq_i32",
+            "s_and_saveexec_b64",
+            "s_and_saveexec_b32",
+            "s_mov_b32",
+            "v_movrels_b32",
+            "v_movreld_b32",
+            "v_movrelsd_b32",
+            "s_xor_b64",
+            "s_xor_b32",
+            "s_nop",
+            "s_cbranch_execnz",
+        ];
+        const MOVES: &[&str] = &["v_movrels_b32", "v_movreld_b32", "v_movrelsd_b32"];
+        let block = &self.p.blocks[b];
+        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
+            || block.insts.last()?.name() != "s_cbranch_execnz"
+            || block.insts.iter().any(|i| !BODY.contains(&i.name()))
+        {
+            return None;
+        }
+        let mut reads: Vec<Value> = Vec::new();
+        let mut m0s: Vec<Value> = Vec::new();
+        let mut moves = Vec::new();
+        // Where the first-lane reads may be read: their compares and copies.
+        let mut uses = Vec::new();
+        for (i, inst) in block.insts.iter().enumerate() {
+            match inst.name() {
+                "v_readfirstlane_b32" => {
+                    let &[(Reg::S(_), x)] = inst.writes.as_slice() else {
+                        return None;
+                    };
+                    self.first_lane_source(x)?;
+                    reads.push(x);
+                }
+                "v_cmp_eq_u32" | "v_cmp_eq_i32" => {
+                    let Fields::Valu(f) = &inst.fields else {
+                        return None;
+                    };
+                    if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+                        return None;
+                    }
+                    let (Some(a), Some(c)) = (f.src.first(), f.src.get(1)) else {
+                        return None;
+                    };
+                    // The first lane's index against the very value it read.
+                    let pair = |first: &Operand, own: &Operand| -> Option<Value> {
+                        let (&Operand::Scalar { code, .. }, &Operand::Vector { reg, .. }) =
+                            (first, own)
+                        else {
+                            return None;
+                        };
+                        let x = inst.read(Reg::S(code))?;
+                        (reads.contains(&x)
+                            && self.first_lane_source(x)? == inst.read(Reg::V(reg))?)
+                        .then_some(x)
+                    };
+                    pair(a, c).or_else(|| pair(c, a))?;
+                    uses.push(i);
+                }
+                "s_mov_b32" => {
+                    let &[(Reg::S(crate::ir::M0), m)] = inst.writes.as_slice() else {
+                        return None;
+                    };
+                    let &[(Reg::S(_), x)] = inst.reads.as_slice() else {
+                        return None;
+                    };
+                    if !reads.contains(&x) {
+                        return None;
+                    }
+                    m0s.push(m);
+                    uses.push(i);
+                }
+                name if MOVES.contains(&name) => {
+                    if !inst
+                        .read(Reg::S(crate::ir::M0))
+                        .is_some_and(|m| m0s.contains(&m))
+                    {
+                        return None;
+                    }
+                    moves.push(i);
+                }
+                "s_and_saveexec_b64" | "s_and_saveexec_b32" | "s_xor_b64" | "s_xor_b32" => {
+                    inst.write(Reg::S(EXEC))?;
+                }
+                _ => {}
+            }
+        }
+        if reads.is_empty() || moves.is_empty() {
+            return None;
+        }
+        (reads.iter().all(|&x| self.used_only_at(x, b, &uses))
+            && m0s.iter().all(|&m| self.used_only_at(m, b, &moves)))
+        .then_some((moves, reads))
+    }
+
+    /// Whether only instructions `at` of block `b` read `v`. A phi may take
+    /// `v` on only if no instruction reads what it joins (a register the loop
+    /// rewrites before any read).
+    fn used_only_at(&self, v: Value, b: usize, at: &[usize]) -> bool {
+        // `v` and the phis it reaches.
+        let mut joined = vec![v];
+        let mut k = 0;
+        while k < joined.len() {
+            let x = joined[k];
+            k += 1;
+            for block in &self.p.blocks {
+                for phi in &block.phis {
+                    if phi.args.contains(&x) && !joined.contains(&phi.value) {
+                        joined.push(phi.value);
+                    }
+                }
+            }
+        }
+        self.p.blocks.iter().enumerate().all(|(c, block)| {
+            block.insts.iter().enumerate().all(|(i, inst)| {
+                inst.reads.iter().all(|r| {
+                    if r.1 == v {
+                        c == b && at.contains(&i)
+                    } else {
+                        !joined[1..].contains(&r.1)
+                    }
+                })
+            })
+        })
+    }
+
     /// Consecutive dwords of one scalar load.
     fn loaded(&self, words: &[Term]) -> Option<Source> {
         let Term::Value(v0) = words[0] else {
@@ -3679,6 +3841,68 @@ pub(crate) mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// A per-lane register index walked lane value by lane value (wave64):
+    /// v53 (lane's v1) goes to v[11 + v51] (v51 = lane's v0).
+    const INDEX_WATERFALL_WAVE64: &[u32] = &[
+        0x7E66_0300, // v_mov_b32 v51, v0
+        0x7E6A_0301, // v_mov_b32 v53, v1
+        0x7E2C_0533, // 0x08: v_readfirstlane_b32 s22, v51
+        0x7D84_6616, // v_cmp_eq_u32 vcc, s22, v51
+        0xBEEA_246A, // s_and_saveexec_b64 vcc, vcc
+        0xBEFC_0316, // s_mov_b32 m0, s22
+        0x7E16_8535, // v_movreld_b32 v11, v53
+        0x89FE_6A7E, // s_xor_b64 exec, exec, vcc
+        0xBF89_FFF9, // s_cbranch_execnz -> 0x08
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// The same with `v_movrels_b32` and a VOP3 compare into s[0:1] (the
+    /// form of `CS_ShadowTileBalanceRTCost` at 0x14d0).
+    const INDEX_WATERFALL_READ_WAVE64: &[u32] = &[
+        0x7E38_0300, // v_mov_b32 v28, v0
+        0x7E10_051C, // 0x04: v_readfirstlane_b32 s8, v28
+        0xD4C2_0000,
+        0x0002_3808, // v_cmp_eq_u32 s[0:1], s8, v28
+        0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+        0xBEFC_0308, // s_mov_b32 m0, s8
+        0x7E70_870B, // v_movrels_b32 v56, v11
+        0x89FE_007E, // s_xor_b64 exec, exec, s[0:1]
+        0xBF89_FFF8, // s_cbranch_execnz -> 0x04
+        0xBF81_0000, // s_endpgm
+    ];
+
+    #[test]
+    fn a_register_index_walked_lane_by_lane_is_a_waterfall() {
+        for words in [INDEX_WATERFALL_WAVE64, INDEX_WATERFALL_READ_WAVE64] {
+            let r = waterfall(words, true).unwrap();
+            assert_eq!(r.waterfall.compares.len(), 1);
+            assert_eq!(r.waterfall.reads.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_register_index_loop_with_a_cross_lane_read_is_no_waterfall() {
+        // v_readlane_b32 s23, v53, 0 in the body: lane 0's v53 in every
+        // pass, which the passes a lane waits through change.
+        let mut words = INDEX_WATERFALL_WAVE64.to_vec();
+        let back = word_at(&words, 0xBF89_FFF9);
+        words[back] = 0xBF89_FFF7;
+        words.splice(back - 1..back - 1, [0xD760_0017, 0x0001_0135]);
+        let r = waterfall(&words, true).unwrap();
+        assert!(r.waterfall.reads.is_empty() && r.waterfall.compares.is_empty());
+    }
+
+    #[test]
+    fn a_register_index_read_used_after_its_loop_is_no_waterfall() {
+        // v_mov_b32 v1, s22 after the loop: the last pass's index, not
+        // each lane's.
+        let mut words = INDEX_WATERFALL_WAVE64.to_vec();
+        let end = word_at(&words, 0xBF81_0000);
+        words.insert(end, 0x7E02_0216);
+        let r = waterfall(&words, true).unwrap();
+        assert!(r.waterfall.reads.is_empty() && r.waterfall.compares.is_empty());
     }
 
     /// Why resource tracking refuses `words`.
