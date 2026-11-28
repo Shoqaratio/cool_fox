@@ -92,12 +92,25 @@ Capture de l'utilisateur `capture-2026-11-28T00-04-44.png` (probablement en UTC,
 - elle n'est pas lissée selon la géométrie ;
 - certaines zones restent sombres et désaturées à côté de zones pleinement éclairées.
 
-Cela évoque un calcul **par tuile ou par groupe de threads** (masque d'ombre ou de lumière solaire, classification de tuiles, tri d'éclairage) dont une partie des tuiles est fausse, vide ou jamais écrite. C'est une **hypothèse**, pas un constat.
+**Condition d'apparition (constat de l'utilisateur, à prendre comme donnée d'entrée) :**
+- **le défaut n'apparaît qu'en mouvement** (caméra qui tourne ou personnage qui se déplace) ;
+- **à l'arrêt, l'image est parfaite** : aucun bloc, l'éclairage solaire est correct ;
+- les blocs n'existent donc que tant que l'image change d'une frame à l'autre.
+
+Interprétation (**hypothèses**, pas des constats) :
+- Le calcul par tuile est juste quand il a le temps de converger. Ce qui casse, c'est le **chemin temporel** : reprojection de l'historique avec les vecteurs de mouvement, rejet ou réinitialisation de l'historique par tuile quand la caméra bouge, accumulation temporelle des ombres ou de l'éclairage solaire, TAA/upscaling.
+- Les blocs rectangulaires à bords nets correspondent probablement aux **tuiles dont l'historique est rejeté** (« disocclusion », mouvement détecté). Pour ces tuiles, le shader de repli ou de reconstruction, qui ne tourne qu'en mouvement, serait faux, refusé (draws dropped) ou jamais écrit. À l'arrêt, ces tuiles ne sont pas rejetées, d'où une image parfaite.
+- Autres causes possibles :
+  - les vecteurs de mouvement eux-mêmes sont faux ou non écrits ;
+  - un compute de **classification de tuiles** compacte la liste des tuiles « en mouvement » (ballot, `mbcnt`, atomique par vague : le motif wave64 typique) et la remplit mal en wave32 ;
+  - un dispatch indirect dont le nombre de groupes vient de cette liste.
+- Conséquence : **un shader qui ne s'exécute qu'en mouvement est suspect en priorité.** Une capture statique ne prouve rien sur le correctif.
 
 ## 5. Plan de diagnostic (dans cet ordre, sans sauter d'étape)
 
 1. **Régression ou défaut ancien ? (décisif)**
-   - Demande à l'utilisateur de lancer **le même endroit, la même heure de jeu**, une fois avec l'exécutable `.bak` et une fois avec l'actuel. Il fait des captures et renvoie les deux `err.log` (`run-why.ps1 -Name sun-old` / `-Name sun-new`). L'échange d'exécutable se fait avec son accord, via `swap-exe.ps1` ou une copie manuelle de `.bak`.
+   - Demande à l'utilisateur de lancer **le même endroit, la même heure de jeu**, une fois avec l'exécutable `.bak` et une fois avec l'actuel. Il renvoie les deux `err.log` (`run-why.ps1 -Name sun-old` / `-Name sun-new`). L'échange d'exécutable se fait avec son accord, via `swap-exe.ps1` ou une copie manuelle de `.bak`.
+   - Dans chaque lancement, il faut **deux captures** : une **à l'arrêt** (référence attendue : parfaite) et une **pendant une rotation continue de la caméra** (là où les blocs apparaissent). Il doit noter l'heure de chacune, pour la recouper avec les horodatages UTC du log.
    - Compare les listes `draws are dropped` (script qui extrait les `hash=`).
    - Si les blocs n'existent **qu'avec le nouveau binaire**, les suspects n°1 sont `f1eff11f` et `8b948391`, traduits en mode **inexact**.
 2. **Isoler le shader fautif.**
@@ -115,6 +128,8 @@ Cela évoque un calcul **par tuile ou par groupe de threads** (masque d'ombre ou
    - **vérifie que le test échoue sans le correctif** (mutation temporaire puis restauration, script `target/tmp/mutate.ps1`).
 5. **Si le défaut existait déjà avec l'ancien binaire :**
    - c'est un shader encore refusé, ou un autre défaut. Relève les refus actifs pendant la scène (horodatage UTC du log vs moment de la capture) ;
+   - priorité aux refus ou `dispatch without a host pipeline dropped` qui **n'apparaissent ou ne se répètent qu'au moment où la caméra bouge**. Compare une période statique et une période en mouvement du même log. Si les refus ne sont journalisés qu'une fois par hash, ajoute un compteur DIAG-TEMP **par frame** des dispatches/draws abandonnés par hash ;
+   - cherche dans le code les passes temporelles (`search_files` sur `motion`, `velocity`, `history`, `reproj`, `taa`, `temporal` dans `victory-gpu` et `victory-pipeline`) : leur rôle exact est **à vérifier**, ne suppose pas qu'elles existent ;
    - les candidats « tuiles » sont des compute shaders refusés (`cc7b23cc` : lecture first-lane sous garde, blocs 19 → 20 ; `2cfa4a6a` ; `73ac6748` ; `no wave32 lowering`) ;
    - **ne touche pas au groupe 3** ;
    - pour `cc7b23cc`, la piste connue est une preuve « uniforme sous garde » entre blocs. Elle n'est valable que si l'entrée dans le bloc 20 implique la garde du bloc 19 ; sinon, rapporte le refus.
@@ -123,6 +138,7 @@ Cela évoque un calcul **par tuile ou par groupe de threads** (masque d'ombre ou
    - Build `diag`, puis remplacement de l'exe **après accord**.
    - Lancement `run-why.ps1` : liste des `dropped` avant et après.
    - Demande à l'utilisateur la séquence **arrêt → rotation de caméra → arrêt → déplacement**, avec captures au même endroit que `capture-2026-11-28T00-04-44.png`.
+   - **Les captures prises en mouvement (rotation et déplacement) sont les seules qui comptent pour valider.** À l'arrêt, l'image était déjà parfaite avant le correctif. Elles servent uniquement à vérifier qu'il n'y a pas de régression statique.
    - Le problème n'est déclaré corrigé que sur ces captures.
 
 ## 6. Compte rendu attendu
